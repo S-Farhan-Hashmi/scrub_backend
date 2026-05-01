@@ -1,15 +1,20 @@
 """
 ASV Navigation System - Main Entry Point
 =========================================
-Reads lake boundary and mission config from  mission_boundary.json
+Reads lake boundary and mission config from mission_boundary.json
 (same format as sample_lake.json).
 
 Usage:
-    python3 main.py                                  # real STM32 hardware
-    python3 main.py --sim                            # desktop simulation
-    python3 main.py --file my_lake.json              # custom boundary file
-    python3 main.py --sim --sweep 4 --angle 30      # sim with custom sweep
-    python3 main.py --no-resume                      # restart mission fresh
+    python3 main.py                                   # real STM32 + camera + sensors
+    python3 main.py --sim                             # desktop simulation (no hardware)
+    python3 main.py --no-vision                       # skip camera / YOLO
+    python3 main.py --no-sensors                      # skip water quality sensor
+    python3 main.py --no-api                          # skip web dashboard
+    python3 main.py --file my_lake.json               # custom boundary file
+    python3 main.py --sim --sweep 4 --angle 30        # sim with custom sweep
+    python3 main.py --no-resume                       # restart mission fresh
+    python3 main.py --model path/to/best_fixed.pt     # custom YOLO model path
+    python3 main.py --api-port 8080                   # custom dashboard port
 """
 
 import argparse
@@ -20,6 +25,9 @@ from pathlib import Path
 
 from controller import MissionController
 from hardware import create_hardware
+from water_quality import WaterQualitySensor
+from vision import VisionSystem
+from api_server import ApiServer
 
 logging.basicConfig(
     level=logging.INFO,
@@ -149,6 +157,34 @@ def main():
         "--no-resume", action="store_true",
         help="Ignore saved mission state and restart from waypoint 0"
     )
+    parser.add_argument(
+        "--model", type=str, default="best_fixed.pt",
+        help="Path to YOLOv5 .pt model file (default: best_fixed.pt)"
+    )
+    parser.add_argument(
+        "--camera", type=str, default="0",
+        help="Camera index or device path (default: 0 = first webcam)"
+    )
+    parser.add_argument(
+        "--sensor-port", type=str, default="/dev/serial0",
+        help="UART port for water quality sensor (default: /dev/serial0)"
+    )
+    parser.add_argument(
+        "--api-port", type=int, default=5000,
+        help="Dashboard web server port (default: 5000)"
+    )
+    parser.add_argument(
+        "--no-vision", action="store_true",
+        help="Disable camera and YOLO object detection"
+    )
+    parser.add_argument(
+        "--no-sensors", action="store_true",
+        help="Disable water quality sensor reading"
+    )
+    parser.add_argument(
+        "--no-api", action="store_true",
+        help="Disable the web dashboard / API server"
+    )
     args = parser.parse_args()
 
     # ── Load mission boundary ─────────────────────────────────────────────
@@ -170,7 +206,13 @@ def main():
         stm32_port = args.port,
     )
 
-    # ── Launch mission ────────────────────────────────────────────────────
+    # ── Water quality sensor ──────────────────────────────────────────────
+    wqs = None
+    if not args.no_sensors:
+        wqs = WaterQualitySensor(port=args.sensor_port)
+        wqs.start()   # graceful no-op if port unavailable
+
+    # ── Launch mission controller (needed before vision + API) ────────────
     mc = MissionController(
         boundary_coords = boundary,
         start_lat       = gs_lat,
@@ -181,8 +223,44 @@ def main():
         resume          = not args.no_resume,
     )
 
+    # ── Vision system ─────────────────────────────────────────────────────
+    vs = None
+    if not args.no_vision:
+        try:
+            vs = VisionSystem(
+                model_path    = args.model,
+                camera_device = args.camera,
+            )
+            vs.start(sensor_hub=mc.sensor_hub)   # plugs into existing SensorHub
+        except Exception as exc:
+            log.warning("VisionSystem failed to start (%s) — continuing without camera.", exc)
+            vs = None
+    if args.sim and vs:
+        log.info("Simulation mode — VisionSystem running on webcam (nav signals disabled).")
+
+    # ── API / Dashboard server ────────────────────────────────────────────
+    api = None
+    if not args.no_api:
+        api = ApiServer(
+            mission_controller = mc,
+            water_quality      = wqs,
+            vision             = vs,
+        )
+        api.start(host="0.0.0.0", port=args.api_port)
+        log.info("Dashboard: http://0.0.0.0:%d", args.api_port)
+
+    # ── Run mission (blocks until complete or Ctrl-C) ─────────────────────
     log.info("Mission starting. Press Ctrl-C to stop gracefully.")
-    mc.run()
+    try:
+        mc.run()
+    finally:
+        if vs:
+            vs.stop()
+        if wqs:
+            wqs.stop()
+        if api:
+            api.stop()
+        log.info("All subsystems shut down.")
 
 
 if __name__ == "__main__":
